@@ -1,0 +1,5 @@
+# Legacy MediaPipe Solutions API used in main.py
+# Python 3.10 or 3.12 is recommended for this version.
+mediapipe==0.10.21
+numpy>=1.23,<2
+opencv-contrib-python>=4.8,<4.12

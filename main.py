@@ -3,6 +3,8 @@ import mediapipe as mp
 import numpy as np
 from ui_utils import draw_mode_buttons, draw_submenu_buttons, draw_option_buttons
 from masks import create_lip_mask, create_eyeshadow_mask
+from face_analysis import calculate_face_features, smooth_face_features, draw_face_analysis_panel
+from diagnosis_bridge import run_diagnoses, draw_diagnosis_panel
 
 # ===================== カメラ設定 =====================
 cap = cv2.VideoCapture(0)
@@ -30,11 +32,12 @@ eye_texture = "Gradient"
 
 
 color_options = {
-    "Pink":   (255, 100, 180),
-    "Orange": (0,   140, 255),
-    "Red":    (0,   0,   255),
-    "Purple": (200, 0,   200)
+    "Pink":   (203, 192, 255),  # BGR
+    "Orange": (80, 127, 255),
+    "Red":    (0, 0, 139),
+    "Purple": (238, 130, 238)   # 紫はたまたま対称っぽくて崩れにくい
 }
+
 color_names = ["Pink", "Orange", "Red", "Purple"]
 selected_color_name = "Pink"
 selected_color = color_options[selected_color_name]
@@ -82,6 +85,17 @@ def from_face_uv(u, v, C, ex, ey, s):
 BASE_EYE_DIST = 120.0
 scale_smooth = 1.0
 SCALE_ALPHA = 0.2
+
+# ===================== 顔特徴分析 =====================
+# まずは推薦には使わず、顔の形状を5つの比率としてリアルタイム表示する。
+# vキーで表示/非表示を切り替えられる。
+show_face_analysis = True
+face_features_smooth = None
+FACE_FEATURE_ALPHA = 0.18
+
+# p: snapshot diagnosis, n: show/hide diagnosis result
+diagnosis_result = None
+show_diagnosis = True
 
 def smooth_scale(eye_dist):
     global scale_smooth
@@ -150,7 +164,7 @@ def draw_radial_stamp(layer, center, radius, color, texture="Gradient", strength
     else:  # Gradient
         # グラデは「中心コア + 外側ハロー」
         core  = (base ** 2.8) * strength * 0.75   # 中心（濃い）
-        halo  = (base ** 1.2) * strength * 0.35   # 外側（薄い）
+        halo  = (base ** 2.8) * strength * 0.35   # 外側（薄い）
         alpha = np.clip(core + halo, 0.0, 1.0)
         # 中心濃い・外薄い
 
@@ -273,7 +287,7 @@ def apply_texture(layer, mask, texture_type, region="cheek"):
 
             # 2) featherで“内側だけ”透明度適用（色は主役にしない）
             a = (feather.astype(np.float32) / 255.0)[..., None]
-            result = (result.astype(np.float32) * a * 0.88).astype(np.uint8)  # ←Tuyaは色を少し薄める
+            result = (result.astype(np.float32) * a * 0.80).astype(np.uint8)  # ←Tuyaは色を少し薄める
 
             # 3) 最後にhardで締める（唇外には絶対出ない）
             result = cv2.bitwise_and(result, result, mask=hard)
@@ -394,7 +408,7 @@ def apply_texture(layer, mask, texture_type, region="cheek"):
                 # 色の乗り専用の重み（shapeより強め）
                 w_color = np.clip(w * 1.9, 0, 1)  # ← ここが色の強さ調整ポイント
 
-                a = (w_color * (mask.astype(np.float32) / 255.0))[..., None]
+                a = (w_color * (mask.astype(np.float32) / 255.0)*0.75)[..., None]
                 result = (result.astype(np.float32) * a).astype(np.uint8)
                 result = cv2.bitwise_and(result, result, mask=mask)
                 return result
@@ -414,13 +428,16 @@ def apply_texture(layer, mask, texture_type, region="cheek"):
             else:
             # ===== Gradientチーク（点にならない版）=====
             # 外側を消しすぎない（中心主張は残す）
-                w = np.clip(dn ** 2.0, 0, 1)          # 4.6 → 2.0（チーク向け）
-                w = 0.35 + 0.65 * w                   # 外側も最低0.35は残す（点化防止）
-                w = cv2.GaussianBlur(w, (0, 0), 2.0)
+                w = np.clip(dn ** 1.4, 0, 1)          # 4.6 → 2.0（チーク向け）
+                w_min = 0.48  # 0.42〜0.55で好み
+                w_max = 0.78
+                w = w_min + (w_max - w_min) * w
+                   # 外側も最低0.35は残す（点化防止）
+                w = cv2.GaussianBlur(w, (0, 0), 3.0)
 
                 if region == "cheek":
                     hsv = cv2.cvtColor(result, cv2.COLOR_BGR2HSV).astype(np.float32)
-                    hsv[..., 1] = np.clip(hsv[..., 1] * (1.0 + 0.25 * (w - 0.35) / 0.65), 0, 255)
+                    hsv[..., 1] = np.clip(hsv[..., 1] * (1.0 + 0.12 * (w - w_min) / (w_max - w_min)), 0, 255)
                     result = cv2.cvtColor(hsv.astype(np.uint8), cv2.COLOR_HSV2BGR)
 
 
@@ -576,6 +593,12 @@ with mp_hands.Hands(
         # -------- キーボード --------
         key = cv2.waitKey(1) & 0xFF
 
+        # 顔特徴パネル表示切替（どのモードでも有効）
+        if key == ord('v'):
+            show_face_analysis = not show_face_analysis
+        if key == ord('n'):
+            show_diagnosis = not show_diagnosis
+
         if mode == "menu":
             if key == ord('1'):
                 mode = "cheek"; submenu = None; clear_points()
@@ -660,12 +683,20 @@ with mp_hands.Hands(
         lip_mask = None
         eyeshadow_mask = None
         cheek_place_mask = None
+        face_features_for_display = None
 
         if face_results is not None and face_results.multi_face_landmarks:
             face_landmarks = face_results.multi_face_landmarks[0].landmark
 
             C, ex, ey, eye_dist = get_face_frame(face_landmarks, w, h)
             scale = smooth_scale(eye_dist)
+
+            # 顔形状を距離に依存しない比率として計算し、EMAで揺れを軽減
+            current_face_features = calculate_face_features(face_landmarks, w, h)
+            face_features_smooth = smooth_face_features(
+                current_face_features, face_features_smooth, FACE_FEATURE_ALPHA
+            )
+            face_features_for_display = face_features_smooth
 
             try:
                 lip_mask = create_lip_mask(frame.shape, face_landmarks, w, h)
@@ -681,6 +712,19 @@ with mp_hands.Hands(
                 cheek_place_mask = create_cheek_place_mask(h, w, face_landmarks)
             except Exception:
                 cheek_place_mask = None
+
+        # ===================== 単発の顔型・パーソナルカラー診断 =====================
+        # pキーはメイクの選択操作と衝突しないようにしている。
+        # 元のカメラフレームを渡し、メイクを描画したcanvasは解析に使わない。
+        if key == ord('p'):
+            snapshot_landmarks = (
+                face_results.multi_face_landmarks[0].landmark
+                if face_results is not None and face_results.multi_face_landmarks
+                else None
+            )
+            diagnosis_result = run_diagnoses(frame.copy(), snapshot_landmarks)
+            show_diagnosis = True
+            print("[DIAGNOSIS]", diagnosis_result)
 
         # ===================== 手入力 → 保存（u,v） =====================
         if tap_cool > 0:
@@ -760,7 +804,7 @@ with mp_hands.Hands(
 
                 # ★ここで apply_texture(region="lip") が呼ばれるので、Tuyaのはみ出しは止まる
                 lip_layer = apply_texture(lip_layer, lip_mask, lip_texture, region="lip")
-                canvas = cv2.addWeighted(canvas, 1.0, lip_layer, 0.55, 0)
+                canvas = cv2.addWeighted(canvas, 1.0, lip_layer, 0.40, 0)
                 if lip_texture == "Gradient":
                     gloss_scale = np.clip(0.9 + 0.3 * (scale_smooth - 1.0), 0.8, 1.2)
                     canvas = add_glossy_gradient_lip(
@@ -829,13 +873,21 @@ with mp_hands.Hands(
 
                 canvas = cv2.addWeighted(canvas, 1.0, cheek_layer, 0.60, 0)
 
+        # ===================== 顔特徴分析表示 =====================
+        if show_face_analysis:
+            draw_face_analysis_panel(canvas, face_features_for_display)
+
+        # 顔型・パーソナルカラーの推定結果を表示
+        if show_diagnosis:
+            draw_diagnosis_panel(canvas, diagnosis_result)
+
         # ===================== ステータス表示 =====================
         info = (
             f"Mode:{mode} "
             f"Lip:{lip_texture} Cheek:{cheek_texture} Eye:{eye_texture} "
             f"Color:{selected_color_name} "
             f"Scale:{scale_smooth:.2f}"
-            f"Keys:1-3 mode | t texture(g/h/j) | c color(a/s/d/f) | r reset | m menu | q quit"
+            f"Keys:1-3 mode | t texture(g/h/j) | c color(a/s/d/f) | r reset | m menu | v ratios | p diagnose | n panel | q quit"
         )
 
         
